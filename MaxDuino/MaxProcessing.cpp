@@ -18,6 +18,7 @@
 #include "buttons.h"
 #include "utils.h"
 #include "audio_i2s.h"
+#include "wifi_config.h"
 #if defined(USE_PCM5120_I2S) && defined(ESP32)
 #include <miniz.h>
 #include <cstdlib>
@@ -48,7 +49,8 @@ word currentPeriod=1;
 word pauseLength=0;
 unsigned long bytesToRead=0;
 bool EndOfFile=false;
-bool speedlockTimingProfile=false;
+bool speedlockTimingProfile=false;   // keep the output level across pauses (SpeedLock)
+bool speedlockDetected=false;        // SpeedLock Auto's verdict for the current file
 static const byte TZX_LOOP_STACK_SIZE = 8;
 static unsigned long tzxLoopStarts[TZX_LOOP_STACK_SIZE];
 static word tzxLoopCounts[TZX_LOOP_STACK_SIZE];
@@ -56,6 +58,35 @@ static byte tzxLoopDepth=0;
 static unsigned long tzxBlockOffsets[512];
 static uint16_t tzxBlockCount=0;
 static int tzxCurrentBlock=-1;
+
+#if defined(PCM5120_I2S_DEBUG) && defined(USE_PCM5120_I2S) && defined(ESP32)
+// Diagnostic logging for the I2S build: where playback is, and whether the
+// renderer ever ran out of data.  Times are ms since Play was pressed.
+static unsigned long i2sDebugPlayStart = 0;
+#ifdef SD_SPI_FAST_CLOCK_MHZ
+extern byte sdClockMHz;
+#endif
+static uint32_t i2sDebugLastUnderruns = 0;
+
+static void i2sDebugBlockStart(byte id, int index)
+{
+  if (id != BLOCKID::ID10 && id != BLOCKID::ID11 && id != BLOCKID::ID14 &&
+      id != BLOCKID::ID15 && id != BLOCKID::ID20 && id != BLOCKID::ID2A) return;
+  Serial.printf("[%7lu ms] block #%d id=%02X @%lu\n",
+                millis() - i2sDebugPlayStart, index + 1, id, bytesRead - 1);
+}
+
+static void i2sDebugCheckUnderruns()
+{
+  const uint32_t n = audio_i2s_underrun_count();
+  if (n != i2sDebugLastUnderruns) {
+    i2sDebugLastUnderruns = n;
+    Serial.printf("[%7lu ms] I2S UNDERRUN #%lu (decoder near block #%d @%lu)\n",
+                  millis() - i2sDebugPlayStart, (unsigned long)n,
+                  tzxCurrentBlock + 1, bytesRead);
+  }
+}
+#endif
 struct TzxCallFrame {
   int returnBlock;
   int targets[16];
@@ -133,6 +164,24 @@ static void indexTZXBlocks() {
 
 PROGMEM const byte TZXTape[7] = {'Z','X','T','a','p','e','!'};
 
+// True if a TZX text block (0x21 group start, 0x30 text description) at
+// offset p names SpeedLock.  Tape preservers label SpeedLock blocks this way,
+// e.g. "Speedlock 7 Block 1".
+static bool tzxBlockNamesSpeedlock(unsigned long p)
+{
+  if (readfile(1, p + 1) != 1) return false;
+  byte len = filebuffer[0];
+  if (len > 20) len = 20;   // filebuffer size
+  if (len < 9 || readfile(len, p + 2) != len) return false;
+  static const char needle[] = "speedlock";
+  for (byte i = 0; i + 9 <= len; ++i) {
+    byte j = 0;
+    while (j < 9 && tolower(filebuffer[i + j]) == needle[j]) ++j;
+    if (j == 9) return true;
+  }
+  return false;
+}
+
 #ifdef ID11CDTspeedup
 bool AMScdt = false;
 #endif
@@ -183,7 +232,20 @@ void UniPlay(){
   if(!entry.open(currentDir, currentFile, O_RDONLY)) {
   //  printtextF(PSTR("Error Opening File"),0);
   }
-  preparePlaybackCache();
+#if defined(PCM5120_I2S_DEBUG) && defined(USE_PCM5120_I2S) && defined(ESP32)
+  const unsigned long heapBeforeWifiOff = ESP.getFreeHeap();
+#endif
+  // Radio off before filling the cache, so its buffers are available too.
+  wifi_config_suspend();
+#if defined(PCM5120_I2S_DEBUG) && defined(USE_PCM5120_I2S) && defined(ESP32)
+  const unsigned long heapBeforeCache = ESP.getFreeHeap();
+  const unsigned long cacheLoadStart = millis();
+#endif
+  const bool playbackCached = preparePlaybackCache();
+#if defined(PCM5120_I2S_DEBUG) && defined(USE_PCM5120_I2S) && defined(ESP32)
+  const unsigned long cacheLoadMs = millis() - cacheLoadStart;
+#endif
+  (void)playbackCached;
 
 #ifdef ID11CDTspeedup
   AMScdt = false;
@@ -205,29 +267,76 @@ void UniPlay(){
     (filenameExt[1] == 'z' || filenameExt[1] == 'Z') &&
     (filenameExt[2] == 'x' || filenameExt[2] == 'X') &&
     filenameExt[3] == '\0';
-  if (compatibilityMode == CompatibilityMode::AUTO && isTzxFile) {
-    if (readfile(10, 0) == 10 && memcmp_P(filebuffer, TZXTape, 7) == 0) {
-      indexTZXBlocks();
-    }
-    bool hasPureTone = false;
-    bool hasPulseSequence = false;
-    bool hasPureData = false;
-    bool hasLoop = false;
+  // Scan the TZX block list once: it drives both Compatibility Mode Auto and
+  // SpeedLock Auto.
+  bool hasPureTone = false;
+  bool hasPulseSequence = false;
+  bool hasPureData = false;
+  bool hasLoop = false;
+  bool namedSpeedlock = false;
+  if (isTzxFile && readfile(10, 0) == 10 && memcmp_P(filebuffer, TZXTape, 7) == 0) {
+    indexTZXBlocks();
     for (uint16_t i = 0; i < tzxBlockCount; ++i) {
       if (readfile(1, tzxBlockOffsets[i]) != 1) continue;
-      if (filebuffer[0] == BLOCKID::ID12) hasPureTone = true;
-      else if (filebuffer[0] == BLOCKID::ID13) hasPulseSequence = true;
-      else if (filebuffer[0] == BLOCKID::ID14) hasPureData = true;
-      else if (filebuffer[0] == BLOCKID::ID24 || filebuffer[0] == BLOCKID::ID25) hasLoop = true;
+      const byte id = filebuffer[0];
+      if (id == BLOCKID::ID12) hasPureTone = true;
+      else if (id == BLOCKID::ID13) hasPulseSequence = true;
+      else if (id == BLOCKID::ID14) hasPureData = true;
+      else if (id == BLOCKID::ID24 || id == BLOCKID::ID25) hasLoop = true;
+      else if ((id == BLOCKID::ID21 || id == BLOCKID::ID30) && !namedSpeedlock) {
+        namedSpeedlock = tzxBlockNamesSpeedlock(tzxBlockOffsets[i]);
+      }
     }
-    speedlockTimingProfile = hasPureTone && hasPulseSequence && hasPureData && hasLoop;
-    TSXCONTROLzxpolarityUEFSWITCHPARITY =
-      hasPureTone && hasPulseSequence && hasPureData;
+  }
+  // A SpeedLock loader is stored as pure tone + pulse sequence + pure data
+  // blocks.  Count it as SpeedLock if the tape also says so in a text block,
+  // or (the original rule) uses loops for the clicking SpeedLock pilot.
+  const bool speedlockStructure = hasPureTone && hasPulseSequence && hasPureData;
+  speedlockDetected = speedlockStructure && (namedSpeedlock || hasLoop);
+#if defined(USE_PCM5120_I2S) && defined(ESP32)
+  if (speedlockMode == SpeedlockMode::ON) speedlockTimingProfile = true;
+  else if (speedlockMode == SpeedlockMode::OFF) speedlockTimingProfile = false;
+  else speedlockTimingProfile = speedlockDetected;
+#else
+  speedlockTimingProfile = speedlockDetected;
+#endif
+  if (compatibilityMode == CompatibilityMode::AUTO && isTzxFile) {
+    TSXCONTROLzxpolarityUEFSWITCHPARITY = speedlockStructure;
   } else {
     TSXCONTROLzxpolarityUEFSWITCHPARITY =
       compatibilityMode == CompatibilityMode::ON;
   }
   isStopped=false;
+
+#if defined(PCM5120_I2S_DEBUG) && defined(USE_PCM5120_I2S) && defined(ESP32)
+  i2sDebugPlayStart = millis();
+  i2sDebugLastUnderruns = 0;
+  Serial.printf("\n=== PLAY %s (%lu bytes, %lu in RAM%s)\n", fileName, filesize,
+                playbackCachedBytes(), playbackCached ? ", SD idle" : ", rest streams from SD");
+  Serial.printf("heap: %lu with WiFi on, %lu with WiFi off, %lu after cache\n",
+                heapBeforeWifiOff, heapBeforeCache, (unsigned long)ESP.getFreeHeap());
+  #ifdef SD_SPI_FAST_CLOCK_MHZ
+  Serial.printf("SD clock %u MHz (0 = fallback), cache filled in %lu ms\n",
+                (unsigned)sdClockMHz, cacheLoadMs);
+  #else
+  Serial.printf("cache filled in %lu ms\n", cacheLoadMs);
+  #endif
+  Serial.printf("rate=%lu Hz volume=%u waveform=%u channel=%u compat=%s polarity=%u speedlockProfile=%u blocks=%u free_heap=%u largest=%u\n",
+                (unsigned long)pcm5120SampleRate, (unsigned)pcm5120I2sAmplitude,
+                (unsigned)pcm5120Waveform, (unsigned)pcm5120Channel,
+                compatibilityMode == CompatibilityMode::AUTO ? "auto" :
+                (compatibilityMode == CompatibilityMode::ON ? "on" : "off"),
+                (unsigned)TSXCONTROLzxpolarityUEFSWITCHPARITY,
+                (unsigned)speedlockTimingProfile, (unsigned)tzxBlockCount,
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  Serial.printf("SpeedLock: setting=%s detected=%u (structure=%u named=%u loop=%u) -> active=%u\n",
+                speedlockMode == SpeedlockMode::AUTO ? "auto" :
+                (speedlockMode == SpeedlockMode::ON ? "on" : "off"),
+                (unsigned)speedlockDetected,
+                (unsigned)(hasPureTone && hasPulseSequence && hasPureData),
+                (unsigned)namedSpeedlock, (unsigned)hasLoop,
+                (unsigned)speedlockTimingProfile);
+#endif
   
   clearBuffer();
 
@@ -259,6 +368,20 @@ void UniPlay(){
 void UniStop() {
 #if defined(USE_PCM5120_I2S) && defined(ESP32)
   audio_i2s_stop();
+  #if defined(PCM5120_I2S_DEBUG)
+  Serial.printf("[%7lu ms] === STOP at @%lu, EOF=%u, underruns=%lu, SD reads=%lu\n",
+                millis() - i2sDebugPlayStart, bytesRead, (unsigned)EndOfFile,
+                (unsigned long)audio_i2s_underrun_count(), playbackSdReads());
+  #elif defined(SERIALSCREEN)
+  {
+    // Each underrun means the producer fell behind and a pulse was stretched.
+    const uint32_t underruns = audio_i2s_underrun_count();
+    if (underruns) {
+      Serial.print(F("I2S underruns: "));
+      Serial.println(underruns);
+    }
+  }
+  #endif
 #else
   Timer.stop();
 #endif
@@ -720,6 +843,9 @@ void TZXProcess() {
         for (uint16_t i=0; i<tzxBlockCount; ++i) {
           if (tzxBlockOffsets[i] == bytesRead-1) { tzxCurrentBlock=i; break; }
         }
+#if defined(PCM5120_I2S_DEBUG) && defined(USE_PCM5120_I2S) && defined(ESP32)
+        i2sDebugBlockStart(currentID, tzxCurrentBlock);
+#endif
       } else {
         // There is no block after the final data block.  Mark the logical
         // end here so the PCM renderer can drain the already generated final
@@ -1544,6 +1670,15 @@ void TZXLoop() {
 
 void UniLoop() {
 #if defined(USE_PCM5120_I2S) && defined(ESP32)
+  // The I2S render task consumes pages on its own; it sets morebuff when it
+  // has taken the page we just filled.  Reset writepos before clearing
+  // morebuff so the renderer never sees a stale "page full" state.
+  if (morebuff)
+  {
+    writepos=0;
+    morebuff=false;
+  }
+
   for(byte i=0; i<64 && writepos<buffsize && start==1; i++)
   {
   #ifdef Use_CAS
@@ -1558,9 +1693,14 @@ void UniLoop() {
     }
   }
 
-  if(audio_i2s_service())
+#if defined(PCM5120_I2S_DEBUG)
+  i2sDebugCheckUnderruns();
+#endif
+
+  if (start==1 && writepos>=buffsize && !morebuff)
   {
-    writepos=0;
+    // Page is full: sleep until the renderer takes it instead of spinning.
+    audio_i2s_wait_for_refill(2);
   }
 #else
   bool _copybuff;

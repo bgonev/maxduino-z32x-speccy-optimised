@@ -17,6 +17,7 @@ extern word pauseLength;
 extern unsigned long bytesToRead;
 extern bool EndOfFile;
 extern bool speedlockTimingProfile;
+extern bool speedlockDetected;
 
 extern word temppause;
 extern byte currentByte;

@@ -21,6 +21,10 @@ extern byte lastByte;
 byte readfile(byte nbytes, unsigned long p);
 bool preparePlaybackCache();
 void releasePlaybackCache();
+// Bytes of the current file, from its start, held in RAM (0 = all from SD).
+unsigned long playbackCachedBytes();
+// Reads that went to the SD card since the cache was prepared.
+unsigned long playbackSdReads();
 byte ReadByte();
 byte ReadWord();
 byte ReadLong();

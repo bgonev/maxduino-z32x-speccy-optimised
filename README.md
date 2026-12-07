@@ -52,7 +52,7 @@ The default display is SSD1306 128x64 at I2C address `0x3C`. If your display is 
 | `LCK` / `LRCK` / `WS` | `GPIO25` |
 | `DIN` / `DATA` | `GPIO27` |
 
-The firmware outputs standard stereo I2S at 44.1 kHz. It does not output `MCLK`/`SCK`; use a PCM5120 module that can derive its clock from BCLK/LRCLK. Most small PCM5120 breakout boards can do this.
+The firmware outputs standard stereo I2S at 96 kHz by default (selectable in the `Sample Rate` menu: 22.05, 44.1, 48, 88.2 or 96 kHz). 96 kHz places pulse edges about twice as precisely as 44.1 kHz; fast SpeedLock loaders such as Daley Thompson's Decathlon load reliably at 96 kHz and fail at 44.1 kHz. It does not output `MCLK`/`SCK`; use a PCM5120 module that can derive its clock from BCLK/LRCLK. Most small PCM5120 breakout boards can do this.
 
 Connect the PCM5120 analog `L` and `R` outputs to the cassette adapter's AUX plug. Start with the volume low, then increase until the target computer loads reliably.
 
@@ -101,12 +101,35 @@ The `Audio Channel` menu item selects `Left` or `Right`; stereo output is not us
 
 The `Skip BLK:2A ?` menu item is off by default. With it off, playback pauses at TZX hardware-type stop blocks for manual tape control; enable it to skip those stops.
 
+The `SpeedLock ?` menu item controls how the output level is handled across pauses on SpeedLock-protected tapes. `Auto` (default) treats a TZX file as SpeedLock when it is built from pure tone, pulse sequence and pure data blocks and either names SpeedLock in a group/text block (for example `Speedlock 7 Block 1`) or uses loop blocks for the SpeedLock pilot. `On` and `Off` force the choice for every tape; use them if a SpeedLock game resets during loading in `Auto`. The setting is saved across power cycles.
+
 ## Prepare The SD Card
 
 1. Format the microSD card as FAT32.
 2. Copy supported tape files to the card, either in the root or in folders.
 3. Supported examples include `.tzx`, `.tap`, `.cdt`, `.cas`, `.uef`, `.mzf`, `.caq`, `.mtx`, `.ay`, `.p`, and `.o`.
 4. Insert the card before powering the ESP32.
+
+## Download Ready-Made Firmware
+
+Compiled firmware for the default wiring is attached to each release:
+<https://github.com/bgonev/maxduino-z32x-speccy-optimised/releases/latest>
+
+The easiest file is `ZX32X_ESP32_DevKit_PCM5120_merged.bin`, a single image that contains the bootloader, partition table and application. Flash it at offset `0x0` with [esptool](https://docs.espressif.com/projects/esptool/) (`pip install esptool`):
+
+```powershell
+esptool.py --chip esp32 --port COMx --baud 460800 write_flash 0x0 ZX32X_ESP32_DevKit_PCM5120_merged.bin
+```
+
+Replace `COMx` with your board's port (Device Manager → Ports). Browser-based flashers such as the Espressif web flasher also accept the merged image at address `0x0`.
+
+The release also has the separate files for flashing at their own offsets:
+
+```powershell
+esptool.py --chip esp32 --port COMx --baud 460800 write_flash -z --flash_mode dio --flash_freq 40m --flash_size 4MB 0x1000 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 firmware_ESP32_DevKit_PCM5120.bin
+```
+
+If your wiring differs from the default, build the firmware yourself as described below.
 
 ## Build The Firmware
 
@@ -118,11 +141,15 @@ From the repository root:
 pio run -e ESP32_DevKit_PCM5120
 ```
 
-If `pio` is not found in the current terminal, open a new PowerShell window. On this machine the direct command is:
+If `pio` is not found in the current terminal, open a new PowerShell window, or run PlatformIO through the Python it was installed into:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Python\Python312\Scripts\pio.exe" run -e ESP32_DevKit_PCM5120
+python -m platformio run -e ESP32_DevKit_PCM5120
 ```
+
+After changing `MaxDuino/userESP32config.h`, clean before building (`pio run -e ESP32_DevKit_PCM5120 -t clean`): the build does not track that file as a dependency, so some changes (the boot logo, for example) are otherwise not picked up.
+
+`ESP32_DevKit_PCM5120_debug` is the same firmware with serial logging at 115200 baud (tape blocks, audio underruns, RAM cache, SD clock and SpeedLock decisions) for troubleshooting.
 
 The compiled binary is written to:
 
@@ -185,7 +212,7 @@ The firmware only saves the settings after the ESP32 successfully connects. On t
 
 The same page also has a `Default volume` field. Save a value there to change the PCM5120 output level used after the next power on.
 
-The `MaxDuino` configuration AP remains available for changing or forgetting the saved WiFi settings. Network services are serviced while playback is stopped, so do configuration and file transfers before starting tape playback.
+The `MaxDuino` configuration AP remains available for changing or forgetting the saved WiFi settings. WiFi is switched off while a tape plays: this frees memory so the whole tape (up to about 200 KB) can be loaded into RAM, and keeps WiFi transmit bursts away from the audio. The `MaxDuino` AP and the saved client connection come back a few seconds after playback stops, so do configuration and file transfers while playback is stopped.
 
 ## IP Address Menu
 
@@ -247,7 +274,7 @@ Check `VCC`, `GND`, `SDA`, and `SCL`. Most modules use address `0x3C`; if yours 
 
 ### SD card is not detected
 
-Use FAT32, check that the module is 3.3V-compatible, and keep SPI wires short. The build uses a conservative SD SPI clock of 4 MHz.
+Use FAT32, check that the module is 3.3V-compatible, and keep SPI wires short. At boot the firmware tries SD SPI clocks of 20, 16 and 10 MHz and keeps the first one that reads the card without CRC errors, falling back to 4 MHz. Shorter wires usually allow a faster clock. To force 4 MHz, remove `SD_SPI_FAST_CLOCK_MHZ` from `MaxDuino/userESP32config.h`.
 
 ### No audio from PCM5120
 

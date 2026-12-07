@@ -168,12 +168,41 @@
 #include "power.h"
 #include "wifi_config.h"
 #include "ftp_server.h"
+#include "audio_i2s.h"
 
 #ifdef BLOCK_EEPROM_PUT
 #include "EEPROM_wrappers.h"
 #endif
 
-SdFat sd;                           //Initialise Sd card 
+SdFat sd;                           //Initialise Sd card
+
+#ifdef SD_SPI_FAST_CLOCK_MHZ
+byte sdClockMHz = 0;                // SPI clock the card was brought up at (0 = fallback clock)
+
+// Bring the card up at the fastest clock that reads reliably.  Each
+// candidate clock must read the first 128 KB of the card without error; with
+// USE_SD_CRC enabled every sector is CRC-checked, so a marginal clock fails
+// here instead of corrupting tape data later.
+static bool sdBeginFast()
+{
+  static const byte clocks[] = SD_SPI_FAST_CLOCK_MHZ;
+  static uint8_t sector[512];
+  for (byte i = 0; i < sizeof(clocks); ++i) {
+    if (sd.begin(chipSelect, SD_SCK_MHZ(clocks[i]))) {
+      bool ok = true;
+      for (uint32_t s = 0; s < 256 && ok; ++s) {
+        ok = sd.card()->readSector(s, sector);
+      }
+      if (ok) {
+        sdClockMHz = clocks[i];
+        return true;
+      }
+    }
+    sd.end();
+  }
+  return false;
+}
+#endif
 SdBaseFile _tmpdirs[2]; // internal file pointers.  (*currentDir points to either _tmpdirs[0] or _tmpdirs[1] and the other is 'scratch')
 SdBaseFile *currentDir = &_tmpdirs[0];  // SD card directory
 byte _alt_tmp_dir = 1; // which of the _tmpdirs is scratch (we flip this between 0 and 1)
@@ -312,8 +341,17 @@ void setup() {
     #endif
   #endif
 
-  while (!sd.begin(chipSelect, SD_SPI_CLOCK_SPEED)) {
+#ifdef SD_SPI_FAST_CLOCK_MHZ
+  bool sdReady = sdBeginFast();
+#else
+  bool sdReady = false;
+#endif
+  while (!sdReady) {
     //Start SD card and check it's working
+    if (sd.begin(chipSelect, SD_SPI_CLOCK_SPEED)) {
+      sdReady = true;
+      break;
+    }
     printtextF(PSTR("No SD Card"),0);
     delay(50);
     wifi_config_loop();
@@ -362,6 +400,9 @@ extern unsigned long soft_poweroff_timer;
 void loop(void) {
   if(start==0)
   {
+    // WiFi is switched off for playback.  Bring it back only once the I2S
+    // renderer has finished draining the end of the tape.
+    if (!audio_i2s_active()) wifi_config_resume();
     wifi_config_loop();
     ftp_server_loop();
   }

@@ -45,6 +45,7 @@ enum MenuItems{
   WAVEFORM,
   CHANNEL,
   SAMPLE_RATE,
+  SPEEDLOCK,
 #endif
 #if defined(WIFI_CONFIG_PORTAL) && defined(ESP32)
   IP_ADDRESS,
@@ -66,6 +67,7 @@ const char MENU_ITEM_VOLUME[] PROGMEM = "Volume";
 const char MENU_ITEM_WAVEFORM[] PROGMEM = "Waveform";
 const char MENU_ITEM_CHANNEL[] PROGMEM = "Audio Channel";
 const char MENU_ITEM_SAMPLE_RATE[] PROGMEM = "Sample Rate";
+const char MENU_ITEM_SPEEDLOCK[] PROGMEM = "SpeedLock ?";
 #endif
 #if defined(WIFI_CONFIG_PORTAL) && defined(ESP32)
 const char MENU_ITEM_IP_ADDRESS[] PROGMEM = "IP Address";
@@ -85,6 +87,7 @@ const char* const MENU_ITEMS[] PROGMEM = {
   MENU_ITEM_WAVEFORM,
   MENU_ITEM_CHANNEL,
   MENU_ITEM_SAMPLE_RATE,
+  MENU_ITEM_SPEEDLOCK,
 #endif
 #if defined(WIFI_CONFIG_PORTAL) && defined(ESP32)
   MENU_ITEM_IP_ADDRESS,
@@ -227,6 +230,35 @@ void doVolumeSubmenu()
   }
 }
 
+void doSpeedlockSubmenu()
+{
+  bool updateScreen = true;
+  lastbtn = true;
+  while(!button_stop() || lastbtn) {
+    if (button_up() && !lastbtn) {
+      speedlockMode = speedlockMode == SpeedlockMode::AUTO ? SpeedlockMode::OFF :
+                      (speedlockMode == SpeedlockMode::ON ? SpeedlockMode::AUTO : SpeedlockMode::ON);
+      savePersistentSpeedlockMode(speedlockMode);
+      lastbtn = true;
+      updateScreen = true;
+    }
+    if (button_down() && !lastbtn) {
+      speedlockMode = speedlockMode == SpeedlockMode::AUTO ? SpeedlockMode::ON :
+                      (speedlockMode == SpeedlockMode::ON ? SpeedlockMode::OFF : SpeedlockMode::AUTO);
+      savePersistentSpeedlockMode(speedlockMode);
+      lastbtn = true;
+      updateScreen = true;
+    }
+    if (updateScreen) {
+      if (speedlockMode == SpeedlockMode::AUTO) printtextF(PSTR("Auto *"), M_LINE2);
+      else if (speedlockMode == SpeedlockMode::ON) printtextF(PSTR("On *"), M_LINE2);
+      else printtextF(PSTR("Off *"), M_LINE2);
+      updateScreen = false;
+    }
+    checkLastButton();
+  }
+}
+
 void doWaveformSubmenu()
 {
   bool updateScreen = true;
@@ -271,13 +303,16 @@ void doChannelSubmenu()
 
 void doSampleRateSubmenu()
 {
-  const uint32_t rates[] = {22050, 44100, 48000};
-  byte selected = pcm5120SampleRate == 22050 ? 0 : (pcm5120SampleRate == 48000 ? 2 : 1);
+  const uint32_t *rates = pcm5120SampleRates;
+  byte selected = 1;
+  for (byte i = 0; i < pcm5120SampleRateCount; ++i) {
+    if (rates[i] == pcm5120SampleRate) selected = i;
+  }
   bool updateScreen = true;
   lastbtn = true;
   while(!button_stop() || lastbtn) {
     if (button_up() && !lastbtn && selected > 0) { selected--; lastbtn=true; updateScreen=true; }
-    if (button_down() && !lastbtn && selected < 2) { selected++; lastbtn=true; updateScreen=true; }
+    if (button_down() && !lastbtn && selected + 1 < pcm5120SampleRateCount) { selected++; lastbtn=true; updateScreen=true; }
     if (button_play() && !lastbtn) {
       pcm5120SampleRate = rates[selected];
       savePersistentPcm5120SampleRate(pcm5120SampleRate);
@@ -403,6 +438,9 @@ void menuMode()
             break;
           case MenuItems::SAMPLE_RATE:
             doSampleRateSubmenu();
+            break;
+          case MenuItems::SPEEDLOCK:
+            doSpeedlockSubmenu();
             break;
         #endif
 

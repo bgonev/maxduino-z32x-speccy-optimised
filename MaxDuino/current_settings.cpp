@@ -27,11 +27,13 @@ static const char PCM5120_I2S_VOLUME_NVS_KEY[] = "volume_v2";
 static const char PCM5120_I2S_WAVEFORM_NVS_KEY[] = "waveform_v1";
 static const char PCM5120_I2S_CHANNEL_NVS_KEY[] = "channel_v1";
 static const char PCM5120_I2S_SAMPLE_RATE_NVS_KEY[] = "rate_v1";
+static const char SPEEDLOCK_MODE_NVS_KEY[] = "speedlock_v1";
 
 word pcm5120I2sAmplitude = DEFAULT_PCM5120_I2S_AMPLITUDE;
 PCM5120Waveform pcm5120Waveform = PCM5120Waveform::SQUARE;
 PCM5120Channel pcm5120Channel = PCM5120Channel::LEFT;
 uint32_t pcm5120SampleRate = PCM5120_I2S_SAMPLE_RATE;
+SpeedlockMode speedlockMode = SpeedlockMode::AUTO;
 
 word clampPcm5120I2sAmplitude(unsigned long value)
 {
@@ -72,8 +74,13 @@ void loadPersistentPcm5120I2sSettings()
   }
   uint32_t savedRate = pcm5120SampleRate;
   if (nvs_get_u32(handle, PCM5120_I2S_SAMPLE_RATE_NVS_KEY, &savedRate) == ESP_OK &&
-      (savedRate == 22050 || savedRate == 44100 || savedRate == 48000)) {
+      isSupportedPcm5120SampleRate(savedRate)) {
     pcm5120SampleRate = savedRate;
+  }
+  uint8_t savedSpeedlock = (uint8_t)SpeedlockMode::AUTO;
+  if (nvs_get_u8(handle, SPEEDLOCK_MODE_NVS_KEY, &savedSpeedlock) == ESP_OK &&
+      savedSpeedlock <= (uint8_t)SpeedlockMode::OFF) {
+    speedlockMode = (SpeedlockMode)savedSpeedlock;
   }
 
   nvs_close(handle);
@@ -106,6 +113,18 @@ bool savePersistentPcm5120Waveform(PCM5120Waveform value)
   return err == ESP_OK;
 }
 
+bool savePersistentSpeedlockMode(SpeedlockMode value)
+{
+  speedlockMode = value;
+  if (!nvs_ready()) return false;
+  nvs_handle_t handle;
+  if (nvs_open("audio_cfg", NVS_READWRITE, &handle) != ESP_OK) return false;
+  esp_err_t err = nvs_set_u8(handle, SPEEDLOCK_MODE_NVS_KEY, (uint8_t)value);
+  if (err == ESP_OK) err = nvs_commit(handle);
+  nvs_close(handle);
+  return err == ESP_OK;
+}
+
 bool savePersistentPcm5120Channel(PCM5120Channel value)
 {
   pcm5120Channel = value;
@@ -118,9 +137,22 @@ bool savePersistentPcm5120Channel(PCM5120Channel value)
   return err == ESP_OK;
 }
 
+// Higher rates place pulse edges more precisely: one sample is ~22.7 us at
+// 44.1 kHz but ~10.4 us at 96 kHz, which matters for fast turbo loaders.
+const uint32_t pcm5120SampleRates[] = {22050, 44100, 48000, 88200, 96000};
+const uint8_t pcm5120SampleRateCount = sizeof(pcm5120SampleRates) / sizeof(pcm5120SampleRates[0]);
+
+bool isSupportedPcm5120SampleRate(uint32_t value)
+{
+  for (uint8_t i = 0; i < pcm5120SampleRateCount; ++i) {
+    if (pcm5120SampleRates[i] == value) return true;
+  }
+  return false;
+}
+
 bool savePersistentPcm5120SampleRate(uint32_t value)
 {
-  if (value != 22050 && value != 44100 && value != 48000) return false;
+  if (!isSupportedPcm5120SampleRate(value)) return false;
   pcm5120SampleRate = value;
   if (!nvs_ready()) return false;
   nvs_handle_t handle;

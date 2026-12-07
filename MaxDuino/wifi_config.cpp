@@ -340,6 +340,29 @@ void wifi_config_begin()
   serverStarted = true;
 }
 
+static bool wifiSuspended = false;
+
+void wifi_config_suspend()
+{
+  if (!serverStarted || wifiSuspended) return;
+  // In this Arduino core WIFI_OFF stops and de-initialises the driver, which
+  // returns its buffers to the heap.  The HTTP and FTP listeners stay
+  // registered and accept connections again once the network is back.
+  WiFi.mode(WIFI_OFF);
+  wifiSuspended = true;
+}
+
+void wifi_config_resume()
+{
+  if (!wifiSuspended) return;
+  wifiSuspended = false;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(WIFI_CONFIG_AP_SSID);
+  if (savedSsid[0]) {
+    WiFi.begin(savedSsid, savedPassword);
+  }
+}
+
 void wifi_config_loop()
 {
   if (serverStarted) {

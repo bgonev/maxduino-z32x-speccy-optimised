@@ -7,7 +7,13 @@
  * 4 buttons to GND: Play/Select=32, Stop/Back=33, Up=14, Down=13
  */
 
+// SD SPI clock.  At boot the clocks in SD_SPI_FAST_CLOCK_MHZ are tried in
+// order; the first one that passes a CRC-checked read test is used (the
+// ESP32 build enables USE_SD_CRC, so marginal wiring shows up as a failed
+// read instead of corrupted data).  SD_SPI_CLOCK_SPEED is the fallback.
+// Remove SD_SPI_FAST_CLOCK_MHZ to always run at the fallback clock.
 #define SD_SPI_CLOCK_SPEED SD_SCK_MHZ(4)
+#define SD_SPI_FAST_CLOCK_MHZ {20, 16, 10}
 
 #ifndef USE_PCM5120_I2S
 #define USE_PCM5120_I2S
@@ -29,7 +35,7 @@
 #define PCM5120_I2S_BCLK_PIN   26
 #define PCM5120_I2S_LRCLK_PIN  25
 #define PCM5120_I2S_DATA_PIN   27
-#define PCM5120_I2S_SAMPLE_RATE 44100
+#define PCM5120_I2S_SAMPLE_RATE 96000
 #define PCM5120_I2S_USE_APLL
 #define DEFAULT_PCM5120_I2S_AMPLITUDE 20000
 #define PCM5120_I2S_VOLUME_STEP 100
@@ -132,7 +138,7 @@
 //#define RECORD_EEPROM_LOGO
 //#define LOAD_EEPROM_LOGO
 
-#define LOGO_128_64 Maxduino2Alf
+#define LOGO_128_64 ZX32XPlayer
 #define LOGO_128_32 LOGOMAXDUINO2
 #define LOGO_84_48 LOGOMAXDUINO2
 
